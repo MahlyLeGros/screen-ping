@@ -14,7 +14,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 screenping-core = { path = "../core" }
-tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri = { version = "2", features = ["tray-icon", "image-png", "macos-private-api"] }
 tauri-plugin-single-instance = "2"
 tauri-plugin-autostart = "2"
 tauri-plugin-dialog = "2"
@@ -38,6 +38,10 @@ windows = { version = "0.62", features = [
   "Win32_Security_Cryptography",
   "Win32_System_Registry",
 ] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Same version as tao's, for the few AppKit calls in src/macos.rs.
+objc2 = "0.6"
 
 [profile.release]
 opt-level = "s"

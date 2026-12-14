@@ -1,7 +1,7 @@
 //! Persistent settings, ported from desktop/main/store.ts.
 
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 pub const PRODUCTION_SERVER_URL: &str = "https://screenping.xyz";
@@ -63,6 +63,22 @@ impl SecretBox for PlainSecretBox {
     }
 }
 
+/// The settings hold the login token: readable by the current user only.
+/// (Windows: the token itself is sealed with DPAPI, and %APPDATA% is per user.)
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
+        // `mode` only applies on creation: fix a file left by an older build.
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        f.write_all(bytes)
+    }
+    #[cfg(not(unix))]
+    std::fs::write(path, bytes)
+}
+
 #[derive(Clone)]
 pub struct SettingsStore {
     inner: Arc<Mutex<Settings>>,
@@ -116,7 +132,7 @@ impl SettingsStore {
         }
         if let Ok(json) = serde_json::to_string_pretty(s) {
             let tmp = path.with_extension("json.tmp");
-            if std::fs::write(&tmp, json).is_ok() {
+            if write_private(&tmp, json.as_bytes()).is_ok() {
                 let _ = std::fs::rename(&tmp, path.as_ref());
             }
         }
