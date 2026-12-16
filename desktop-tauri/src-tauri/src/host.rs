@@ -90,7 +90,9 @@ impl OverlayHost for Host {
         if let Ok(hwnd) = win.hwnd() {
             crate::win32::show_topmost_no_activate(hwnd);
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        crate::macos::show_no_activate(&win);
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
             let _ = win.set_always_on_top(true);
             let _ = win.show();
@@ -108,7 +110,9 @@ impl OverlayHost for Host {
         if let Ok(hwnd) = win.hwnd() {
             crate::win32::show_topmost_no_activate(hwnd);
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        crate::macos::show_no_activate(&win);
+        #[cfg(not(any(windows, target_os = "macos")))]
         let _ = win.show();
     }
 

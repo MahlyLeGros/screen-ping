@@ -126,7 +126,9 @@ impl SocketEvents for Events {
     fn idle_seconds(&self) -> u64 {
         #[cfg(windows)]
         return crate::win32::idle_seconds();
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        return crate::macos::idle_seconds();
+        #[cfg(not(any(windows, target_os = "macos")))]
         0
     }
 }
@@ -155,6 +157,24 @@ fn builder<'a>(app: &'a AppHandle, label: &'a str, page: &str) -> WebviewWindowB
         .initialization_script(BRIDGE)
         .additional_browser_args(BROWSER_ARGS)
         .decorations(false)
+}
+
+/// Height of the pages' title bar (theme.css --titlebar-h, .updater__top).
+const TITLEBAR_H: f64 = 38.0;
+const UPDATER_TOP_H: f64 = 34.0;
+
+/// A normal app window (login, main, update). On macOS it gets the native
+/// rounded frame, shadow and traffic lights; elsewhere the page's own title
+/// bar is the whole frame.
+fn app_window<'a>(app: &'a AppHandle, label: &'a str, page: &str, titlebar_h: f64) -> WebviewWindowBuilder<'a, tauri::Wry, AppHandle> {
+    let b = builder(app, label, page);
+    #[cfg(target_os = "macos")]
+    return crate::macos::native_chrome(b, titlebar_h);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = titlebar_h;
+        b
+    }
 }
 
 impl App {
@@ -228,6 +248,8 @@ impl App {
         overlay.set_ignore_cursor_events(true)?;
         #[cfg(windows)]
         crate::win32::make_tool_window(overlay.hwnd()?);
+        #[cfg(target_os = "macos")]
+        crate::macos::make_overlay_window(&overlay);
 
         // Audio-only pings. Kept "visible" off-screen so WebView2 never
         // suspends it; click-through and never focused.
@@ -251,6 +273,13 @@ impl App {
             crate::win32::make_tool_window(hwnd);
             crate::win32::show_topmost_no_activate(hwnd);
         }
+        // Same on macOS: ordered in (off-screen, transparent), so WebKit
+        // never treats the page as hidden and throttles its timers.
+        #[cfg(target_os = "macos")]
+        {
+            crate::macos::make_overlay_window(&audio);
+            crate::macos::show_no_activate(&audio);
+        }
         crate::host::mark_webview_visible(&audio);
         Ok(())
     }
@@ -262,7 +291,7 @@ impl App {
             let _ = w.set_focus();
             return;
         }
-        let built = builder(&self.handle, LOGIN, "login")
+        let built = app_window(&self.handle, LOGIN, "login", TITLEBAR_H)
             .inner_size(380.0, 560.0)
             .resizable(false)
             .maximizable(false)
@@ -298,7 +327,7 @@ impl App {
         }
         let s = self.store.get();
         let me = Arc::downgrade(self);
-        let built = builder(&self.handle, MAIN, "app")
+        let built = app_window(&self.handle, MAIN, "app", TITLEBAR_H)
             .inner_size(if s.compact { COMPACT_WIDTH } else { MAIN_SIZE.0 }, if s.compact { 132.0 } else { MAIN_SIZE.1 })
             .min_inner_size(560.0, if s.compact { COMPACT_MIN_HEIGHT } else { FULL_MIN_HEIGHT })
             .resizable(!s.compact)
@@ -367,7 +396,7 @@ impl App {
         if let Some(w) = self.win(MENU) {
             return Some(w);
         }
-        let w = builder(&self.handle, MENU, "menu")
+        let menu = builder(&self.handle, MENU, "menu")
             .inner_size(278.0, 360.0)
             .resizable(false)
             .maximizable(false)
@@ -375,10 +404,14 @@ impl App {
             .skip_taskbar(true)
             .always_on_top(true)
             .shadow(true)
-            .visible(false)
-            .background_color(tauri::window::Color(6, 6, 10, 255))
-            .build()
-            .ok()?;
+            .visible(false);
+        // macOS: transparent window, the page draws a rounded panel (bridge.js)
+        // and the system shadow follows its corners, like a native popover.
+        #[cfg(target_os = "macos")]
+        let menu = menu.transparent(true).background_color(tauri::window::Color(0, 0, 0, 0));
+        #[cfg(not(target_os = "macos"))]
+        let menu = menu.background_color(tauri::window::Color(6, 6, 10, 255));
+        let w = menu.build().ok()?;
         let me = Arc::downgrade(self);
         w.on_window_event(move |e| {
             if let WindowEvent::Focused(false) = e {
@@ -461,6 +494,8 @@ impl App {
         self.position_menu(&w);
         let _ = w.show();
         let _ = w.set_focus();
+        #[cfg(target_os = "macos")]
+        crate::macos::popup_shadow(&w);
     }
 
     pub fn resize_menu(&self, width: f64, height: f64) {
@@ -478,6 +513,8 @@ impl App {
             self.reveal_menu();
         } else if w.is_visible().unwrap_or(false) {
             self.position_menu(&w);
+            #[cfg(target_os = "macos")]
+            crate::macos::popup_shadow(&w);
         }
     }
 
@@ -493,6 +530,14 @@ impl App {
         let light = crate::win32::light_taskbar();
         #[cfg(not(windows))]
         let light = false;
+        // macOS: a retina template image; the menu bar tints it black or
+        // white itself (light/dark mode, wallpaper tinting, highlight).
+        #[cfg(target_os = "macos")]
+        let bytes: &[u8] = {
+            let _ = light;
+            include_bytes!("../icons/macos/tray-template@2x.png")
+        };
+        #[cfg(not(target_os = "macos"))]
         let bytes: &[u8] = if light {
             include_bytes!("../icons/tray-icon-dark.png")
         } else {
@@ -501,6 +546,7 @@ impl App {
         let me = Arc::downgrade(self);
         let tray = TrayIconBuilder::with_id("main")
             .icon(Image::from_bytes(bytes).expect("tray icon"))
+            .icon_as_template(cfg!(target_os = "macos"))
             .tooltip("Screen Ping — connecting…")
             .show_menu_on_left_click(false)
             .on_tray_icon_event(move |_tray, event| {
@@ -778,7 +824,9 @@ impl App {
 
     /// Background checks: at launch, then every 4 hours (installed builds).
     pub fn init_updater(self: &Arc<Self>) {
-        if cfg!(debug_assertions) {
+        // The update feed only carries the Windows installer: the macOS build
+        // is updated by downloading the new .dmg (see begin_manual_update).
+        if cfg!(debug_assertions) || cfg!(target_os = "macos") {
             return;
         }
         let me = Arc::downgrade(self);
@@ -819,6 +867,12 @@ impl App {
     }
 
     pub fn begin_manual_update(self: &Arc<Self>) {
+        // No silent installer on macOS (not signed with an Apple Developer ID
+        // yet): send people to the site, where the download lives.
+        if cfg!(target_os = "macos") {
+            self.open_url(&self.store.server_url());
+            return;
+        }
         self.manual_update.store(true, Ordering::SeqCst);
         self.show_update_window();
         if cfg!(debug_assertions) || self.updater.is_busy() {
@@ -834,7 +888,7 @@ impl App {
             let _ = w.set_focus();
             return;
         }
-        let built = builder(&self.handle, UPDATE, "update")
+        let built = app_window(&self.handle, UPDATE, "update", UPDATER_TOP_H)
             .inner_size(380.0, 214.0)
             .resizable(false)
             .maximizable(false)

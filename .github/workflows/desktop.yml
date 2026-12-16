@@ -58,3 +58,74 @@ jobs:
         with:
           name: screen-ping-tauri
           path: desktop-tauri/src-tauri/target/release/bundle/nsis/*-setup.exe
+
+  # Universal macOS app (Apple Silicon + Intel), ad-hoc signed: no Apple
+  # Developer ID yet, so no notarization. The .dmg is the run artifact.
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop-tauri/src-tauri
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build renderer
+        working-directory: desktop
+        run: |
+          npm ci --no-audit --no-fund --ignore-scripts
+          npx vite build
+      - name: Prepare renderer for Tauri
+        working-directory: desktop-tauri
+        run: node scripts/prepare-renderer.mjs
+      - name: Build app and dmg
+        working-directory: desktop-tauri
+        run: npx --yes @tauri-apps/cli@2 build --target universal-apple-darwin
+      - name: Check the bundle
+        working-directory: desktop-tauri/src-tauri/target/universal-apple-darwin/release/bundle
+        run: |
+          app="macos/Screen Ping.app"
+          lipo "$app/Contents/MacOS/Screen Ping" -verify_arch arm64 x86_64
+          codesign --verify --deep --strict --verbose=2 "$app"
+          codesign -dv "$app" 2>&1 | grep -E "Identifier|Signature|Format"
+          /usr/libexec/PlistBuddy -c "Print :LSUIElement" -c "Print :CFBundleURLTypes:0:CFBundleURLSchemes:0" \
+            -c "Print :CFBundleShortVersionString" -c "Print :LSMinimumSystemVersion" "$app/Contents/Info.plist"
+          ls -lh dmg/*.dmg
+      - name: Launch smoke test
+        working-directory: desktop-tauri/src-tauri/target/universal-apple-darwin/release/bundle
+        run: |
+          "macos/Screen Ping.app/Contents/MacOS/Screen Ping" > "$RUNNER_TEMP/app.log" 2>&1 &
+          pid=$!
+          sleep 15
+          screencapture -x "$RUNNER_TEMP/macos-login.png" || true
+          if ! kill -0 "$pid" 2>/dev/null; then
+            echo "The app exited during launch:"; cat "$RUNNER_TEMP/app.log"; exit 1
+          fi
+          kill "$pid"
+          wait "$pid" || true
+          settings="$HOME/Library/Application Support/com.screenping.tauri/settings.json"
+          test "$(stat -f '%Lp' "$settings")" = 600
+          test "$(head -c 6 "$settings")" = "sp-v1:"
+          # A second launch must reopen the encrypted file using the same Keychain item.
+          "macos/Screen Ping.app/Contents/MacOS/Screen Ping" >> "$RUNNER_TEMP/app.log" 2>&1 &
+          pid=$!
+          sleep 10
+          if ! kill -0 "$pid" 2>/dev/null; then
+            cat "$RUNNER_TEMP/app.log"; exit 1
+          fi
+          kill "$pid"
+          cat "$RUNNER_TEMP/app.log"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: screen-ping-macos
+          path: desktop-tauri/src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: macos-screenshot
+          path: ${{ runner.temp }}/macos-login.png
+          if-no-files-found: ignore

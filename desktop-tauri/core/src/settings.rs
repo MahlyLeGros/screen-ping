@@ -1,7 +1,10 @@
 //! Persistent settings, ported from desktop/main/store.ts.
 
+use aes_gcm::{aead::{Aead, AeadCore, OsRng}, Aes256Gcm, KeyInit, Nonce};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use std::io::{self, ErrorKind};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 pub const PRODUCTION_SERVER_URL: &str = "https://screenping.xyz";
@@ -63,11 +66,28 @@ impl SecretBox for PlainSecretBox {
     }
 }
 
+/// The settings hold the login token: readable by the current user only.
+/// (Windows: the token itself is sealed with DPAPI, and %APPDATA% is per user.)
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
+        // `mode` only applies on creation: fix a file left by an older build.
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        f.write_all(bytes)
+    }
+    #[cfg(not(unix))]
+    std::fs::write(path, bytes)
+}
+
 #[derive(Clone)]
 pub struct SettingsStore {
     inner: Arc<Mutex<Settings>>,
     path: Option<Arc<PathBuf>>,
     secrets: Arc<dyn SecretBox>,
+    file_cipher: Option<Arc<Aes256Gcm>>,
 }
 
 impl SettingsStore {
@@ -81,13 +101,49 @@ impl SettingsStore {
             inner: Arc::new(Mutex::new(settings)),
             path: Some(Arc::new(path)),
             secrets,
+            file_cipher: None,
         };
         store.apply_launch_at_login_default();
         store
     }
 
+    /// Protect both tokens and the rest of the session with a platform-held key.
+    /// Migrate legacy JSON before any other writes. Never reset unreadable data.
+    pub fn load_encrypted(path: PathBuf, key: [u8; 32]) -> io::Result<Self> {
+        let cipher = Aes256Gcm::new(&key.into());
+        let invalid = || io::Error::new(ErrorKind::InvalidData, "Cannot decrypt settings");
+        let (settings, migrate) = match std::fs::read_to_string(&path) {
+            Ok(data) => match data.strip_prefix("sp-v1:") {
+                Some(encoded) => {
+                    let bytes = STANDARD.decode(encoded).map_err(|_| invalid())?;
+                    if bytes.len() < 12 {
+                        return Err(invalid());
+                    }
+                    let (nonce, ciphertext) = bytes.split_at(12);
+                    let plain = cipher.decrypt(Nonce::from_slice(nonce), ciphertext)
+                        .map_err(|_| invalid())?;
+                    (serde_json::from_slice(&plain)?, false)
+                }
+                None => (serde_json::from_str(&data)?, true),
+            },
+            Err(e) if e.kind() == ErrorKind::NotFound => (Settings::default(), false),
+            Err(e) => return Err(e),
+        };
+        let store = Self {
+            inner: Arc::new(Mutex::new(settings)),
+            path: Some(Arc::new(path)),
+            secrets: Arc::new(PlainSecretBox),
+            file_cipher: Some(Arc::new(cipher)),
+        };
+        if migrate {
+            store.save(&store.get())?;
+        }
+        store.apply_launch_at_login_default();
+        Ok(store)
+    }
+
     pub fn in_memory(settings: Settings, secrets: Arc<dyn SecretBox>) -> Self {
-        Self { inner: Arc::new(Mutex::new(settings)), path: None, secrets }
+        Self { inner: Arc::new(Mutex::new(settings)), path: None, secrets, file_cipher: None }
     }
 
     fn lock(&self) -> MutexGuard<'_, Settings> {
@@ -100,26 +156,32 @@ impl SettingsStore {
 
     /// Mutate and persist.
     pub fn update<R>(&self, f: impl FnOnce(&mut Settings) -> R) -> R {
-        let (r, snapshot) = {
-            let mut s = self.lock();
-            let r = f(&mut s);
-            (r, s.clone())
-        };
-        self.save(&snapshot);
+        // Serialize writes so concurrent updates cannot share the same temp file.
+        let mut s = self.lock();
+        let r = f(&mut s);
+        if let Err(e) = self.save(&s) {
+            log::warn!("Could not save settings: {e}");
+        }
         r
     }
 
-    fn save(&self, s: &Settings) {
-        let Some(path) = &self.path else { return };
+    fn save(&self, s: &Settings) -> io::Result<()> {
+        let Some(path) = &self.path else { return Ok(()) };
         if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
+            std::fs::create_dir_all(dir)?;
         }
-        if let Ok(json) = serde_json::to_string_pretty(s) {
-            let tmp = path.with_extension("json.tmp");
-            if std::fs::write(&tmp, json).is_ok() {
-                let _ = std::fs::rename(&tmp, path.as_ref());
-            }
+        let mut bytes = serde_json::to_vec_pretty(s)?;
+        if let Some(cipher) = &self.file_cipher {
+            let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
+            let ciphertext = cipher.encrypt(&nonce, bytes.as_slice())
+                .map_err(|_| io::Error::other("Cannot encrypt settings"))?;
+            let mut payload = nonce.to_vec();
+            payload.extend(ciphertext);
+            bytes = format!("sp-v1:{}", STANDARD.encode(payload)).into_bytes();
         }
+        let tmp = path.with_extension("json.tmp");
+        write_private(&tmp, &bytes)?;
+        std::fs::rename(tmp, path.as_ref())
     }
 
     /// Same one-time flip as store.ts `applyLaunchAtLoginDefault`.
@@ -167,4 +229,26 @@ impl SettingsStore {
             s.refresh_token = None;
         });
     }
+}
+
+#[test]
+fn encrypted_settings_migrate_and_preserve_session() {
+    let path = std::env::temp_dir().join(format!("{}.json", uuid::Uuid::new_v4()));
+    std::fs::write(&path, r#"{"accessToken":"access-secret","refreshToken":"refresh-secret","paused":true}"#).unwrap();
+    let store = SettingsStore::load_encrypted(path.clone(), [1; 32]).unwrap();
+    let first = std::fs::read_to_string(&path).unwrap();
+    assert!(first.starts_with("sp-v1:") && !first.contains("secret"));
+    store.update(|_| ());
+    let second = std::fs::read_to_string(&path).unwrap();
+    assert_ne!(first, second);
+    assert!(SettingsStore::load_encrypted(path.clone(), [2; 32]).is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), second);
+    let restored = SettingsStore::load_encrypted(path.clone(), [1; 32]).unwrap();
+    assert_eq!(restored.access_token().as_deref(), Some("access-secret"));
+    assert_eq!(restored.refresh_token().as_deref(), Some("refresh-secret"));
+    assert!(restored.get().paused);
+    restored.clear_session_tokens();
+    let logged_out = SettingsStore::load_encrypted(path.clone(), [1; 32]).unwrap();
+    assert!(logged_out.access_token().is_none() && logged_out.refresh_token().is_none());
+    std::fs::remove_file(path).unwrap();
 }

@@ -96,6 +96,34 @@
     el.style.opacity = String(to);
   });
 
+  // macOS: the window has the native frame and traffic lights (app.rs
+  // native_chrome), so the Windows-style minimize/close buttons go away, and
+  // the tray popup becomes a rounded panel in a transparent window.
+  if (/Mac/.test(navigator.platform || navigator.userAgent)) {
+    const css = `
+      html.sp-mac .titlebar .icon-btn[title="Minimize"],
+      html.sp-mac .titlebar .icon-btn--close,
+      html.sp-mac .updater__close { display: none !important; }
+      html.sp-mac .updater__top { padding-left: 80px; }
+      html.sp-mac.sp-menu, html.sp-mac body.menu-body { background: transparent; }
+      html.sp-mac .menu {
+        min-height: 100vh;
+        border-radius: 12px;
+        overflow: hidden;
+        box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.1);
+      }
+    `;
+    const addStyle = () => {
+      document.documentElement.classList.add("sp-mac");
+      if (location.pathname.endsWith("/menu.html")) document.documentElement.classList.add("sp-menu");
+      const style = document.createElement("style");
+      style.textContent = css;
+      (document.head || document.documentElement).appendChild(style);
+    };
+    if (document.head) addStyle();
+    else document.addEventListener("DOMContentLoaded", addStyle, { once: true });
+  }
+
   // Electron honours `-webkit-app-region: drag`; Tauri needs startDragging().
   window.addEventListener("mousedown", (e) => {
     if (e.button !== 0 || !T()) return;
