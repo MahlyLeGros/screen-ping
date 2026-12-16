@@ -3902,9 +3902,11 @@ name = "screen-ping-tauri"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "getrandom 0.3.4",
  "log",
  "objc2",
  "screenping-core",
+ "security-framework",
  "serde",
  "serde_json",
  "tauri",

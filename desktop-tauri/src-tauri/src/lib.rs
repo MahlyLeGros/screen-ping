@@ -31,6 +31,7 @@ pub(crate) fn apply_autostart(handle: &tauri::AppHandle, enabled: bool) {
     let _ = if enabled { launcher.enable() } else { launcher.disable() };
 }
 
+#[cfg(not(target_os = "macos"))]
 fn secret_box() -> Arc<dyn SecretBox> {
     #[cfg(windows)]
     return Arc::new(win32::DpapiSecretBox);
@@ -58,6 +59,9 @@ pub fn run() {
         .setup(|tauri_app| {
             let handle = tauri_app.handle().clone();
             let dir = handle.path().app_config_dir()?;
+            #[cfg(target_os = "macos")]
+            let store = SettingsStore::load_encrypted(dir.join("settings.json"), macos::settings_key()?)?;
+            #[cfg(not(target_os = "macos"))]
             let store = SettingsStore::load(dir.join("settings.json"), secret_box());
             // macOS: a menu bar app (no Dock icon), like the Windows tray app.
             // Info.plist's LSUIElement does the same for installed builds; this

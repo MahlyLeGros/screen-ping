@@ -89,7 +89,7 @@ jobs:
         working-directory: desktop-tauri/src-tauri/target/universal-apple-darwin/release/bundle
         run: |
           app="macos/Screen Ping.app"
-          lipo -info "$app/Contents/MacOS/Screen Ping"
+          lipo "$app/Contents/MacOS/Screen Ping" -verify_arch arm64 x86_64
           codesign --verify --deep --strict --verbose=2 "$app"
           codesign -dv "$app" 2>&1 | grep -E "Identifier|Signature|Format"
           /usr/libexec/PlistBuddy -c "Print :LSUIElement" -c "Print :CFBundleURLTypes:0:CFBundleURLSchemes:0" \
@@ -104,6 +104,18 @@ jobs:
           screencapture -x "$RUNNER_TEMP/macos-login.png" || true
           if ! kill -0 "$pid" 2>/dev/null; then
             echo "The app exited during launch:"; cat "$RUNNER_TEMP/app.log"; exit 1
+          fi
+          kill "$pid"
+          wait "$pid" || true
+          settings="$HOME/Library/Application Support/com.screenping.tauri/settings.json"
+          test "$(stat -f '%Lp' "$settings")" = 600
+          test "$(head -c 6 "$settings")" = "sp-v1:"
+          # A second launch must reopen the encrypted file using the same Keychain item.
+          "macos/Screen Ping.app/Contents/MacOS/Screen Ping" >> "$RUNNER_TEMP/app.log" 2>&1 &
+          pid=$!
+          sleep 10
+          if ! kill -0 "$pid" 2>/dev/null; then
+            cat "$RUNNER_TEMP/app.log"; exit 1
           fi
           kill "$pid"
           cat "$RUNNER_TEMP/app.log"

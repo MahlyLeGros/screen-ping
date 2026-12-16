@@ -17,17 +17,37 @@ const OVERLAY_LEVEL: isize = 1000;
 /// Mission Control or the window cycle.
 const OVERLAY_BEHAVIOR: usize = (1 << 0) | (1 << 4) | (1 << 6) | (1 << 8);
 
-fn ns_window(win: &WebviewWindow) -> Option<usize> {
-    win.ns_window().ok().map(|p| p as usize).filter(|p| *p != 0)
+/// Resolve and retain the window only on the main thread. The window can
+/// close between scheduling this callback and actually running it.
+fn with_ns_window(win: &WebviewWindow, f: impl FnOnce(&AnyObject) + Send + 'static) {
+    let window = win.clone();
+    let _ = win.run_on_main_thread(move || {
+        let Ok(ptr) = window.ns_window() else { return };
+        // SAFETY: Tauri returns a borrowed NSWindow on the AppKit thread.
+        // Keep it alive even if an AppKit call re-enters the event loop.
+        if let Some(ns) = unsafe { objc2::rc::Retained::retain(ptr.cast::<AnyObject>()) } {
+            f(&ns);
+        }
+    });
 }
 
-/// Runs `f` with the NSWindow on the main thread (AppKit requirement).
-fn with_ns_window(win: &WebviewWindow, f: impl FnOnce(&AnyObject) + Send + 'static) {
-    let Some(ptr) = ns_window(win) else { return };
-    let _ = win.run_on_main_thread(move || {
-        let ns = unsafe { &*(ptr as *const AnyObject) };
-        f(ns);
-    });
+/// Only create a key when Keychain explicitly reports errSecItemNotFound.
+/// A denied or locked Keychain must never cause us to overwrite a key.
+pub fn settings_key() -> std::io::Result<[u8; 32]> {
+    use security_framework::passwords::{get_generic_password, set_generic_password};
+    use std::io::Error;
+    const SERVICE: &str = "com.screenping.tauri";
+    const ACCOUNT: &str = "settings-v1";
+    match get_generic_password(SERVICE, ACCOUNT) {
+        Ok(bytes) => bytes.try_into().map_err(|_| Error::other("Invalid settings key")),
+        Err(e) if e.code() == -25300 => {
+            let mut key = [0; 32];
+            getrandom::fill(&mut key).map_err(|e| Error::other(e.to_string()))?;
+            set_generic_password(SERVICE, ACCOUNT, &key).map_err(Error::other)?;
+            Ok(key)
+        }
+        Err(e) => Err(Error::other(e)),
+    }
 }
 
 /// Overlay and audio windows: top level, every Space, click-through, never

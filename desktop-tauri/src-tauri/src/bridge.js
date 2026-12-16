@@ -105,7 +105,7 @@
       html.sp-mac .titlebar .icon-btn--close,
       html.sp-mac .updater__close { display: none !important; }
       html.sp-mac .updater__top { padding-left: 80px; }
-      html.sp-mac body.menu-body { background: transparent; }
+      html.sp-mac.sp-menu, html.sp-mac body.menu-body { background: transparent; }
       html.sp-mac .menu {
         min-height: 100vh;
         border-radius: 12px;
@@ -113,8 +113,9 @@
         box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.1);
       }
     `;
-    document.documentElement.classList.add("sp-mac");
     const addStyle = () => {
+      document.documentElement.classList.add("sp-mac");
+      if (location.pathname.endsWith("/menu.html")) document.documentElement.classList.add("sp-menu");
       const style = document.createElement("style");
       style.textContent = css;
       (document.head || document.documentElement).appendChild(style);

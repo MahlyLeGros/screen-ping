@@ -42,6 +42,8 @@ windows = { version = "0.62", features = [
 [target.'cfg(target_os = "macos")'.dependencies]
 # Same version as tao's, for the few AppKit calls in src/macos.rs.
 objc2 = "0.6"
+security-framework = "3"
+getrandom = "0.3"
 
 [profile.release]
 opt-level = "s"
